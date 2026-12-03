@@ -50,6 +50,12 @@ int main(int argc, char **argv){
 	char *exe_path       = exe_path_owned ? exe_path_owned : program;
 	size_t arena_size    = 64 * 1024 * 1024;
 
+	char *env_size = getenv("AKTUA_ARENA_SIZE");
+	if(env_size != NULL && !parse_size(env_size, &arena_size)){
+		fprintf(stderr, "AKTUA_ARENA_SIZE expects a size, e.g. 256M\n");
+		return 1;
+	}
+
 	if(argc > 0 && strcmp(argv[0], "--arena-size") == 0){
 		shift(&argc, &argv);
 		if(argc == 0 || !parse_size(shift(&argc, &argv), &arena_size)){
