@@ -29,9 +29,10 @@ typedef struct {
 	size_t offset;
 	size_t capacity;
 } Arena;
-void *arena_alloc(Arena *a, size_t size);
-size_t arena_save(Arena *a);
-void   arena_restore(Arena *a, size_t offset);
+typedef struct { size_t pos; } ArenaMark; // Could be expanded in the future to allow chunking
+void      *arena_alloc(Arena *a, size_t size);
+ArenaMark  arena_save(Arena *a);
+void       arena_restore(Arena *a, ArenaMark mark);
 
 //============================== 
 //

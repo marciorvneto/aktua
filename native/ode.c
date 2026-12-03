@@ -215,15 +215,15 @@ typedef struct {
 // TODO: Allow the user to somehow pass an additional collection of values to
 // the function. Probably with closures.
 static SolverStatus user_defined_rhs(double t, double *y, size_t ylen, double *yout, void *data){
-	FnCtx *ctx       = (FnCtx*) data;
+	FnCtx *ctx   = (FnCtx*) data;
 
-	Value t_val = make_num(t);
-	Value state = make_real_vector(y, ylen);
+	Value t_val  = make_num(t);
+	Value state  = make_real_vector(y, ylen);
 
 	Value argv[] = {t_val, state};
 
-	size_t scratch = arena_save(ctx->a);
-	Value out = call_function(ctx->a, ctx->e, ctx->script_path, ctx->name, ctx->fun, 
+	ArenaMark scratch = arena_save(ctx->a);
+	Value out         = call_function(ctx->a, ctx->e, ctx->script_path, ctx->name, ctx->fun, 
 														2, argv, 0, NULL, ctx->silent);
 
 	if(out.valueType == VALUE_NAN) { arena_restore(ctx->a, scratch); return SOLVER_FN_FAILED; }

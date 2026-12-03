@@ -71,17 +71,22 @@ void *arena_alloc(Arena *a, size_t size){
 	return a->base + aligned_offset;
 }
 
-size_t arena_save(Arena *a){
-	return a->offset;
+ArenaMark arena_save(Arena *a){
+	return (ArenaMark) { a->offset };
 }
 
-void arena_restore(Arena *a, size_t offset){
-	a->offset = offset;
+void arena_restore(Arena *a, ArenaMark mark){
+	a->offset = mark.pos;
 }
 
 #define CONCAT_INTERNAL(x,y) x##y
 #define CONCAT(x, y) CONCAT_INTERNAL(x, y)
-#define SCRATCH_SCOPE(arena) for(size_t CONCAT(scratch_, __LINE__) = arena_save(arena), _once = 1; _once == 1; arena_restore(arena, CONCAT(scratch_, __LINE__)), _once = 0)
+#define SCRATCH_SCOPE(arena)                                          \
+        for(                                                          \
+						ArenaMark CONCAT(scratch_, __LINE__) = arena_save(arena), \
+						                 *_once = &CONCAT(scratch_, __LINE__);    \
+						_once;                                                    \
+						arena_restore(arena, CONCAT(scratch_, __LINE__)), _once = NULL)
 
 //============================== 
 //
@@ -3462,7 +3467,7 @@ void poly_aberth_solve(Arena *ta, Polynomial poly, double complex *roots) {
     }
 
     // Scratch memory
-    size_t scratch = arena_save(ta);
+    ArenaMark scratch = arena_save(ta);
     double complex *temp = arena_alloc(
         ta, deg * sizeof(double complex)
     );
@@ -6609,8 +6614,8 @@ Value call_function(Arena *ta, Environment *e, char *script_path, const char *na
 
 	// Push a new environment for the function scope
 
-  size_t scratch = arena_save(e->frame);
-	size_t t_mark  = arena_save(ta);
+  ArenaMark scratch = arena_save(e->frame);
+	ArenaMark t_mark  = arena_save(ta);
 	Environment *new_env = push_env(e);
 
 	// Set its argument values to those evaluated before
@@ -7654,7 +7659,7 @@ int eval_tensor_assignment(Arena *ta, Environment *e, char *script_path, AST *st
 	size_t *sizes      = tensor->value->value.tensor.sizes;
 	DType dtype        = tensor->value->value.tensor.dtype;
 
-	size_t save        = ta->offset;
+	ArenaMark save     = arena_save(ta);
 
 	for(
 			AST *index = stmt->as.statement.tensor_indices;
@@ -7705,8 +7710,7 @@ int eval_tensor_assignment(Arena *ta, Environment *e, char *script_path, AST *st
 
 	tensor->value->value.tensor.dtype = final_dtype;
 
-	ta->offset = save;
-
+	arena_restore(ta, save);
 	return 0;
 }
 
@@ -7747,7 +7751,7 @@ ExecStatus eval_unpack(Arena *ta, Environment *e, char *script_path, AST *stmt, 
 	}
 
 	// Evaluate the expression (the rhs)
-	size_t scratch = arena_save(ta);
+	ArenaMark scratch = arena_save(ta);
 	size_t errors  = e->run_stats->runtime_errors;
 	Value value    = eval_expr(ta, e, script_path, stmt->as.statement.expr, silent);
 	if(e->run_stats->runtime_errors != errors){
@@ -7880,7 +7884,7 @@ ExecStatus eval_stmt(
 
     char *id = stmt->as.for_stmt.id->as.literal.value.id;
     for(size_t i = 0; i < it->count; i++){
-      size_t scratch = arena_save(ta);   // iterable lives below this mark, so it survives
+      ArenaMark scratch = arena_save(ta);   // iterable lives below this mark, so it survives
 
       size_t off = i * it->strides[0];
       Value item = it->dtype == DTYPE_COMPLEX ? make_complex(it->data.cx[off])
@@ -7910,7 +7914,7 @@ ExecStatus eval_stmt(
 
 	if(stmt->statement_type == STATEMENT_WHILE){
 		while(1){
-			size_t scratch = arena_save(ta);
+			ArenaMark scratch = arena_save(ta);
 
 			Value cond = eval_expr(ta, e, script_path, stmt->as.while_stmt.expr, &silent);
 			if(cond.valueType != VALUE_NUMBER && cond.valueType != VALUE_BOOLEAN){
@@ -8199,10 +8203,10 @@ int launch_repl(Arena *ta, Environment *e, char *script_path, bool quiet){
 		pending[pending_len]   = '\0'; 
 
     // Tokenization and parsing use the permanent arena
-		size_t scratch = e->persistent->offset;
-    AST *ast       = arena_alloc(e->persistent, sizeof(AST));
-    int result     = parse_source(e,  pending, pending_len, ast, true);
-		if(result != PARSE_OK) e->persistent->offset = scratch;
+		ArenaMark scratch = arena_save(e->persistent);
+    AST *ast          = arena_alloc(e->persistent, sizeof(AST));
+    int result        = parse_source(e,  pending, pending_len, ast, true);
+		if(result != PARSE_OK) arena_restore(e->persistent, scratch);
 
 		if(result == PARSE_INCOMPLETE) continue;
 

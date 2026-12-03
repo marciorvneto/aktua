@@ -303,7 +303,7 @@ static void plot_braille_frame(
 		const PlotAxis *ay
 		)
 { 
-	size_t scratch = arena_save(a);
+	ArenaMark scratch = arena_save(a);
 
 	// ---- y labels: one optional label per character row ----
 
@@ -415,7 +415,7 @@ int plot_layout(const PlotData *data, PlotLayout *out){
 
 void plot_braille(Arena *a, FILE *out, const PlotData *data,
 		const PlotLayout *layout, size_t cols, size_t rows){
-	size_t scratch = arena_save(a);
+	ArenaMark scratch = arena_save(a);
 	BrailleCanvas c = {
 		.cols  = cols,
 		.rows  = rows,
