@@ -72,7 +72,7 @@ typedef struct {
 	double     Ts;   // Sample time. Ts = 0 means CT, Ts > 0 means DT
 } TransferFunction;
 
-#define MAX_DIMS 8
+#define MAX_DIMS 4
 typedef enum { DTYPE_REAL, DTYPE_COMPLEX } DType;
 typedef struct {
   DType dtype;
