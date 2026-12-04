@@ -2,13 +2,21 @@
 #define AKTUA_CORE_H
 
 #include <stdio.h>
+#include <string.h>
 #include <stdbool.h>
 #include <complex.h>
 
 #define LEN(x) (sizeof((x))/sizeof((x)[0]))
-#define UNREACHABLE(x) do { fprintf(stderr, "Unreachable: " x); exit(1); } while(0);
+#define UNREACHABLE(x) do { fprintf(stderr, "Unreachable: " x "\n"); exit(1); } while(0)
 #define MAX(x,y) ((x) > (y) ? (x) : (y))
 #define MIN(x,y) ((x) < (y) ? (x) : (y))
+
+#ifdef __MINGW_PRINTF_FORMAT
+#define AKTUA_PRINTF __MINGW_PRINTF_FORMAT
+#else
+#define AKTUA_PRINTF printf
+#endif
+
 
 //============================== 
 //
@@ -21,9 +29,10 @@ typedef struct {
 	size_t offset;
 	size_t capacity;
 } Arena;
-void *arena_alloc(Arena *a, size_t size);
-size_t arena_save(Arena *a);
-void   arena_restore(Arena *a, size_t offset);
+typedef struct { size_t pos; } ArenaMark; // Could be expanded in the future to allow chunking
+void      *arena_alloc(Arena *a, size_t size);
+ArenaMark  arena_save(Arena *a);
+void       arena_restore(Arena *a, ArenaMark mark);
 
 //============================== 
 //
@@ -63,7 +72,7 @@ typedef struct {
 	double     Ts;   // Sample time. Ts = 0 means CT, Ts > 0 means DT
 } TransferFunction;
 
-#define MAX_DIMS 8
+#define MAX_DIMS 4
 typedef enum { DTYPE_REAL, DTYPE_COMPLEX } DType;
 typedef struct {
   DType dtype;
@@ -146,6 +155,11 @@ struct KwArg {
 	Value      value;
 };
 
+Value call_function(Arena *ta, Environment *e, char *script_path, const char *name,
+										Value *fun, size_t argc, Value *args, size_t kwargc,
+										KwArg *kwargs, int *silent);
+
+const char *fn_name(Value *fn);
 
 // ----------- Factories -----------------
 
@@ -156,11 +170,45 @@ Value make_tensor(Tensor tens);
 Value make_function(Function fun);
 Value value_clone(Arena *a, Value *v);
 
+inline static char *cstr_clone(Arena *a, const char *cstr){
+	size_t len  = strlen(cstr);
+	char *clone = arena_alloc(a, len + 1);
+	memcpy(clone, cstr, len);
+	clone[len]  = '\0';
+	return clone;
+}
+
+// ----------- Getters -----------------
+
+const Value *kwarg_get(size_t kwargc, const KwArg *kwargs, const char *name);
+bool kwarg_number(Environment *e, const char *fn, size_t kwargc, const KwArg *kwargs,
+		const char *name, double *out);
+
 // ----------- Tensor helpers -----------------
 
 int as_real_vector(Arena *a, Value *v, double **data, size_t *n);
 Value make_real_vector(double *data, size_t n);
+Value make_real_matrix(double *data, size_t nrow, size_t ncol);
 Value make_tuple(Tuple tuple);
+
+//============================== 
+//
+//    Printing
+//
+//============================== 
+
+// A common interface for printing
+typedef struct {
+	FILE   *file;
+	Arena  *a;
+	char   *buf;
+	size_t  len;
+	size_t  cap;
+} Out;
+
+void out_putc(Out *o, char c);
+void out_puts(Out *o, const char *s);
+void out_printf(Out *o, const char *fmt, ...) __attribute__((format(AKTUA_PRINTF, 2, 3)));
 
 //============================== 
 //
@@ -191,12 +239,6 @@ struct Environment {
 	RunStats    *run_stats;
 	char        *exe_path;
 };
-
-#ifdef __MINGW_PRINTF_FORMAT
-#define AKTUA_PRINTF __MINGW_PRINTF_FORMAT
-#else
-#define AKTUA_PRINTF printf
-#endif
 
 void runtime_error(Environment *e, const char *fmt, ...)
 	__attribute__((format(AKTUA_PRINTF, 2, 3)));
@@ -230,5 +272,6 @@ typedef struct {
 
 extern const NativeModule hydraulics_module;
 extern const NativeModule orbital_module;
+extern const NativeModule ode_module;
 
 #endif // !AKTUA_CORE_H

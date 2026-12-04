@@ -19,7 +19,7 @@
 #include "core.h"
 #include "plot.h"
 
-#define AKTUA_VERSION "0.2.0"
+#define AKTUA_VERSION "0.4.0"
 #define DISPLAY_SIG 6
 
 #define POLY_CANCEL_TOL (64 * DBL_EPSILON)
@@ -58,7 +58,12 @@ void arena_destroy(Arena *a){
 void *arena_alloc(Arena *a, size_t size){
 	size_t aligned_offset = ALIGN_ALLOC(a->offset, ALIGNMENT);
 	if(aligned_offset + size > a->capacity){
-		fprintf(stderr, "Arena capacity exceeded. Currently at %zu, requested %zu\n", a->offset, size);
+		fprintf(stderr,
+				"Out of memory: the %zu MB arena is full.\n"
+				"Memory is released when a function returns, so a loop that keeps\n"
+				"building new values grows until then. Preallocate with zeros() and\n"
+				"assign elements, or move the loop body into a function.\n",
+				a->capacity / (1024 * 1024));
 		exit(1);
 	}
 	a->offset = aligned_offset + size;
@@ -66,17 +71,22 @@ void *arena_alloc(Arena *a, size_t size){
 	return a->base + aligned_offset;
 }
 
-size_t arena_save(Arena *a){
-	return a->offset;
+ArenaMark arena_save(Arena *a){
+	return (ArenaMark) { a->offset };
 }
 
-void arena_restore(Arena *a, size_t offset){
-	a->offset = offset;
+void arena_restore(Arena *a, ArenaMark mark){
+	a->offset = mark.pos;
 }
 
 #define CONCAT_INTERNAL(x,y) x##y
 #define CONCAT(x, y) CONCAT_INTERNAL(x, y)
-#define SCRATCH_SCOPE(arena) for(size_t CONCAT(scratch_, __LINE__) = arena_save(arena), _once = 1; _once == 1; arena_restore(arena, CONCAT(scratch_, __LINE__)), _once = 0)
+#define SCRATCH_SCOPE(arena)                                          \
+        for(                                                          \
+						ArenaMark CONCAT(scratch_, __LINE__) = arena_save(arena), \
+						                 *_once = &CONCAT(scratch_, __LINE__);    \
+						_once;                                                    \
+						arena_restore(arena, CONCAT(scratch_, __LINE__)), _once = NULL)
 
 //============================== 
 //
@@ -411,8 +421,10 @@ char *alloc_string(Arena *a, size_t len){
 	X(TOK_RCURLY,     "'}'")         \
 	X(TOK_COMMA,      "','")         \
 	X(TOK_DOT,        "'.'")         \
+	X(TOK_COLON,        "':'")       \
 	X(TOK_EQ,         "'='")         \
 	X(TOK_DBL_EQ,     "'=='")        \
+	X(TOK_NEQ,     "'!='")           \
 	X(TOK_LT,         "'<'")         \
 	X(TOK_GT,         "'>'")         \
 	X(TOK_LEQ,        "'<='")        \
@@ -432,10 +444,6 @@ char *alloc_string(Arena *a, size_t len){
 	X(TOK_AT,         "'@'")         \
 	X(TOK_SEMI,       "';'")         \
 	X(TOK_TYPE_COUNT, " ")
-
-
-
-
 
 typedef enum {
 #define X(name, user) name,
@@ -846,6 +854,11 @@ int tokenize(Arena *a, const char *line, size_t n, Token *tokens , size_t *num_t
 			push_token(tokens, num_tokens, start, tokenizer.line, tok);
 			continue;
 		};
+		if(tokenizer_is_symbol(pos, "!") && tokenizer_lookahead(pos, "=")) {
+			Token tok = tokenizer_make_symbol(a, TOK_NEQ, &tokenizer, 2);
+			push_token(tokens, num_tokens, start, tokenizer.line, tok);
+			continue;
+		};
 		if((symbol_len = tokenizer_is_symbol(pos, "+"))) {
 			Token tok = tokenizer_make_symbol(a, TOK_PLUS, &tokenizer, symbol_len);
 			push_token(tokens, num_tokens, start, tokenizer.line, tok);
@@ -952,6 +965,11 @@ int tokenize(Arena *a, const char *line, size_t n, Token *tokens , size_t *num_t
 			push_token(tokens, num_tokens, start, tokenizer.line, tok);
 			continue;
 		};
+		if((symbol_len = tokenizer_is_symbol(pos, ":"))) {
+			Token tok = tokenizer_make_symbol(a, TOK_COLON, &tokenizer, symbol_len);
+			push_token(tokens, num_tokens, start, tokenizer.line, tok);
+			continue;
+		};
 		if((symbol_len = tokenizer_is_symbol(pos, ";"))) {
 			Token tok = tokenizer_make_symbol(a, TOK_SEMI, &tokenizer, symbol_len);
 			push_token(tokens, num_tokens, start, tokenizer.line, tok);
@@ -993,8 +1011,8 @@ int tokenize(Arena *a, const char *line, size_t n, Token *tokens , size_t *num_t
 	      X(AST_FN_CALL)        \
 	      X(AST_PARAM)          \
 	      X(AST_CALL)           \
+	      X(AST_SLICE)          \
 	      X(AST_KWARG)          \
-	      X(AST_ARGS_LIST)      \
 	      X(AST_NODE_TYPE_COUNT)
 				
 typedef enum {
@@ -1093,6 +1111,7 @@ struct AST {
 			char          *dst;
 			AST           *expr;
 			AST           *tensor_indices;
+			AST           *targets;
 		} statement;
 
 		struct {
@@ -1186,6 +1205,11 @@ struct AST {
 			char   *name;
 			AST    *value;
 		} call_arg;
+
+		struct   {
+			AST *start;
+			AST *stop;
+		} slice;
 
 
 	} as;
@@ -1333,6 +1357,14 @@ AST *ast_make_id(Arena *pa, size_t len){
 	return expr;
 }
 
+AST *ast_make_id_from_cstr(Arena *pa, const char *cstr){
+	AST *expr = ast_alloc(pa, AST_ID);
+	expr->statement_type       = STATEMENT_EXPR;
+	expr->as.literal.value.id  = cstr_clone(pa, cstr);
+	expr->as.literal.valueType = VALUE_ID;
+	return expr;
+}
+
 AST *ast_make_param(Arena *pa, const char *id){
 	AST *param                    = ast_alloc(pa, AST_PARAM);
   size_t len                    = strlen(id);
@@ -1452,6 +1484,14 @@ AST *ast_make_kwarg(Arena *pa, const char *kwarg){
 	return call_arg;
 }
 
+AST *ast_make_slice(Arena *pa){
+	AST *slice = ast_alloc(pa, AST_SLICE);
+	slice->statement_type = STATEMENT_EXPR;
+	slice->as.slice.start = NULL;
+	slice->as.slice.stop  = NULL;
+	return slice;
+}
+
 bool count_call_args(AST *list, size_t *argc, size_t *kwargc){
 	bool has_seen_kwarg = false;
 	for(AST *arg = list; arg != NULL; arg = arg->next){
@@ -1546,7 +1586,7 @@ AST *parse_array(Arena *pa, AST *parent, Parser *parser){
 	return array;
 }
 
-AST *parse_args_list(Arena *pa, AST *parent, Parser *parser);
+AST *parse_index_list(Arena *pa, AST *parent, Parser *parser);
 AST *parse_call_args_list(Arena *pa, AST *parent, Parser *parser);
 AST *parse_fn_call(Arena *pa, AST *parent, Parser *parser){
     Token *name = parser_eat(TOK_ID, parser);
@@ -1602,16 +1642,63 @@ AST *parse_id(Arena *pa, AST *parent, Parser *parser) {
 		return id;
 }
 
+AST *parse_slice_stop(Arena *pa, AST *parent, Parser *parser){
+	size_t save = parser->next;
+	AST *expr = parse_expression(pa, parent, parser);
+	if(expr) return expr;
 
-AST *parse_args_list_tail(Arena *pa, AST *parent, Parser *parser){
-	if(!parser_eat(TOK_COMMA, parser)) return NULL;
-	return parse_args_list(pa, parent, parser);
+	parser->next = save;
+	return NULL;
 }
 
-AST *parse_args_list(Arena *pa, AST *parent, Parser *parser){
-	AST *first = parse_expression(pa, parent, parser);
+AST *parse_index_tail(Arena *pa, AST *parent, Parser *parser, AST *start){
+	// eps: no colon, just an expression
+	if(!parser_eat(TOK_COLON, parser)) return start;
+
+	// ":" SLICE_STOP
+	AST *slice            = ast_make_slice(pa);
+	slice->as.slice.start = start;
+	slice->as.slice.stop  = parse_slice_stop(pa, parent, parser);
+	return slice;
+}
+
+AST *parse_index_expr(Arena *pa, AST *parent, Parser *parser){
+	AST *expr = parse_expression(pa, parent, parser);
+	if(!expr) return NULL;
+	return parse_index_tail(pa, parent, parser, expr);
+}
+
+AST *parse_index_begin_slice(Arena *pa, AST *parent, Parser *parser){
+	if(!parser_eat(TOK_COLON, parser)) return NULL;
+	AST *slice = ast_make_slice(pa);
+	slice->as.slice.start = NULL;
+	slice->as.slice.stop  = parse_slice_stop(pa, parent, parser);
+	return slice;
+}
+
+AST *parse_index(Arena *pa, AST *parent, Parser *parser){
+	size_t save = parser->next;
+	AST *index = NULL;
+	if(
+			(parser->next = save, index = parse_index_expr(pa, parent, parser)) ||
+			(parser->next = save, index = parse_index_begin_slice(pa, parent, parser))
+		)
+	{
+		return index;
+	}
+	return NULL;
+}
+
+
+AST *parse_index_list_tail(Arena *pa, AST *parent, Parser *parser){
+	if(!parser_eat(TOK_COMMA, parser)) return NULL;
+	return parse_index_list(pa, parent, parser);
+}
+
+AST *parse_index_list(Arena *pa, AST *parent, Parser *parser){
+	AST *first = parse_index(pa, parent, parser);
 	if(first == NULL) return NULL;
-	AST *tail   = parse_args_list_tail(pa, parent, parser);
+	AST *tail   = parse_index_list_tail(pa, parent, parser);
 	first->next = tail;
 	return first;
 }
@@ -1815,7 +1902,7 @@ AST *parse_postfix_tail_dot(Arena *pa, AST *parent, Parser *parser, AST *target)
 }
 AST *parse_postfix_tail_lbrack(Arena *pa, AST *parent, Parser *parser, AST *target){
 	if(parser_eat(TOK_LBRACKET, parser) == NULL) return NULL;
-	AST *args_list = parse_args_list(pa, parent, parser);
+	AST *args_list = parse_index_list(pa, parent, parser);
 	if(!args_list) return NULL;
 	if(parser_eat(TOK_RBRACKET, parser) == NULL) return NULL;
 
@@ -1891,6 +1978,7 @@ AST *parse_comparison(Arena *pa, AST *parent, Parser *parser){
 	if(!left) return NULL;
 	while(!parser_done(parser) && (
 			parser_peek(parser)->type == TOK_DBL_EQ ||
+			parser_peek(parser)->type == TOK_NEQ    ||
 			parser_peek(parser)->type == TOK_LT     ||
 			parser_peek(parser)->type == TOK_GT     ||
 			parser_peek(parser)->type == TOK_LEQ    ||
@@ -1899,12 +1987,22 @@ AST *parse_comparison(Arena *pa, AST *parent, Parser *parser){
 	{
 		Token *op_tok         = parser_eat(parser_peek(parser)->type, parser);
 		if(!op_tok) return NULL;
-		AST   *binop          = ast_make_binop(pa, op_from_tok(op_tok->type));
+		OpType op_type        = op_tok->type == TOK_NEQ ? OP_DBL_EQ : op_from_tok(op_tok->type);
+		AST   *binop          = ast_make_binop(pa, op_type);
 		AST   *right          = parse_additive(pa, parent, parser);
 		if(!right)  return NULL;
 		binop->as.binop.left  = left;
 		binop->as.binop.right = right;
 		left = binop;
+
+		// Desugar !=
+
+		if(op_tok->type == TOK_NEQ){
+			AST *unop = ast_make_unop(pa, OP_NOT);
+			unop->as.unop.arg = binop;
+			left = unop;
+		}
+
 	}
 	return left;
 }
@@ -2018,22 +2116,27 @@ AST *parse_block(Arena *pa, AST *parent, Parser *parser){
   return list;
 }
 
-AST *parse_declaration(Arena *pa, AST *parent, Parser *parser){
+AST *parse_unpack(Arena *pa, AST *parent, Parser *parser);
+AST *parse_target(Arena *pa, AST *parent, Parser *parser){
 	Token *id   = NULL;
+	if((id = parser_eat(TOK_ID, parser))){ return ast_make_id_from_cstr(pa, id->value); }
+	return parse_unpack(pa, parent, parser);
+}
+
+AST *parse_declaration(Arena *pa, AST *parent, Parser *parser){
+	AST *decl   = ast_make_statement(pa, STATEMENT_DECL_ASSIGN);
 	if(!parser_keyword_eat("let", parser)) return NULL;
-	if((id = parser_eat(TOK_ID, parser)) == NULL) return NULL;
+	AST *target = parse_target(pa, parent, parser);
+	if(!target) return NULL;
 	if(!parser_eat(TOK_EQ, parser)) return NULL;
-	AST *expr = parse_expression(pa, parent, parser);
+	AST *expr   = parse_expression(pa, decl, parser);
 	if(!expr) return NULL;
-  if(!parser_eat_stmt_end(parser)) return NULL;
 
-	size_t len              = strlen(id->value);
-	AST *decl               = ast_make_statement(pa, STATEMENT_DECL_ASSIGN);
 	decl->as.statement.expr = expr;
-	decl->as.statement.dst  = arena_alloc(pa, len + 1);
-	memcpy(decl->as.statement.dst, id->value, len);
-	decl->as.statement.dst[len] = '\0';
+	if(target->type == AST_ID){ decl->as.statement.dst = target->as.literal.value.id; }
+	else{ decl->as.statement.targets = target; }
 
+	if(!parser_eat_stmt_end(parser)) return NULL;
 	return decl;
 }
 
@@ -2049,10 +2152,10 @@ int parse_lvalue(Arena *pa, AST *parent, Parser *parser, AST *stmt){
 		return 1;
 	}
 
-	AST *args_list = parse_args_list(pa, stmt, parser);
-	if(!args_list) return 0;
+	AST *index_list = parse_index_list(pa, stmt, parser);
+	if(!index_list) return 0;
 	if(parser_eat(TOK_RBRACKET, parser) == NULL) return 0;
-	stmt->as.statement.tensor_indices = args_list;
+	stmt->as.statement.tensor_indices = index_list;
 	return 1;
 }
 
@@ -2088,14 +2191,14 @@ AST *lvalue_as_expr(Arena *pa, AST *stmt){
 	return indexing;
 }
 
-AST *parse_assignment(Arena *pa, AST *parent, Parser *parser){
+
+AST *parse_assignment_lvalue(Arena *pa, AST *parent, Parser *parser){
 	AST *stmt         = ast_make_statement(pa, STATEMENT_ASSIGN);
 	int lvalue_ok     = parse_lvalue(pa, parent, parser, stmt);
 	if(!lvalue_ok) return NULL;
-	size_t assign_idx = parser->next;
 	Token *assign_op  = parse_assign_op(pa, parent, parser);
 	if(!assign_op) return NULL;
-	AST *expression   = parse_expression(pa, parent, parser);
+	AST *expression   = parse_expression(pa, stmt, parser);
 	if(!expression) return NULL;
 
 	stmt->as.statement.expr = expression;
@@ -2111,13 +2214,7 @@ AST *parse_assignment(Arena *pa, AST *parent, Parser *parser){
 			case TOK_DIV_EQ:   op = OP_DIV;   break;
 			case TOK_MOD_EQ:   op = OP_MOD;   break;
 			case TOK_CARET_EQ: op = OP_POW;   break;
-			default: 
-				{
-					char msg[64];
-					snprintf(msg, sizeof(msg), "unknown operator %s.", TOKEN_NAMES[assign_op->type]);
-					parser_error(parser, &parser->tokens[assign_idx] - parser->tokens, msg);
-					return NULL;
-				}
+			default: UNREACHABLE("compound assignment op");
 		}
 		AST *binop              = ast_make_binop(pa, op);
 		binop->as.binop.left    = lvalue_as_expr(pa, stmt);
@@ -2128,6 +2225,74 @@ AST *parse_assignment(Arena *pa, AST *parent, Parser *parser){
 
 	if(!parser_eat_stmt_end(parser)) return NULL;
 	return stmt;
+}
+
+AST *parse_unpack_tail(Arena *pa, AST *parent, Parser *parser){
+	size_t save = parser->next;
+	Token *id = NULL;
+	if(!parser_eat(TOK_COMMA, parser)) return NULL;
+	if((id = parser_eat(TOK_ID, parser)) == NULL){
+		parser->next = save;
+		return NULL;
+	}
+	AST *id_node  = ast_make_id_from_cstr(pa, id->value);
+	id_node->next = parse_unpack_tail(pa, parent, parser);
+	return id_node;
+}
+
+AST *parse_unpack(Arena *pa, AST *parent, Parser *parser){
+	Token *id1 = NULL;
+	Token *id2 = NULL;
+	if(!parser_eat(TOK_LPAREN, parser)) return NULL;
+	if((id1 = parser_eat(TOK_ID, parser)) == NULL) return NULL;
+	if(!parser_eat(TOK_COMMA, parser)) return NULL;
+	if((id2 = parser_eat(TOK_ID, parser)) == NULL) return NULL;
+
+	AST *tuple    = ast_make_tuple(pa);
+	AST *id1_node = ast_make_id_from_cstr(pa, id1->value);
+	AST *id2_node = ast_make_id_from_cstr(pa, id2->value);
+
+	tuple->as.tuple.first = id1_node;
+	id1_node->next        = id2_node;
+
+	AST *tail = parse_unpack_tail(pa, parent, parser); // OK to be NULL
+																										 
+	id2_node->next = tail;
+
+	if(!parser_eat(TOK_RPAREN, parser)) return NULL;
+
+	size_t size = 0;
+	for(AST *node = tuple->as.tuple.first; node != NULL; node = node->next) size++;
+
+	tuple->as.tuple.size = size;
+	return tuple;
+}
+
+
+AST *parse_assignment_unpack(Arena *pa, AST *parent, Parser *parser){
+	AST *stmt   = ast_make_statement(pa, STATEMENT_ASSIGN);
+	AST *target = parse_unpack(pa, parent, parser);
+	if(!target) return NULL;
+	if(!parser_eat(TOK_EQ, parser)) return NULL;
+	AST *expr   = parse_expression(pa, stmt, parser);
+	if(!expr) return NULL;
+
+	stmt->as.statement.expr    = expr;
+	stmt->as.statement.targets = target;
+
+	if(!parser_eat_stmt_end(parser)) return NULL;
+	return stmt;
+}
+
+AST *parse_assignment(Arena *pa, AST *parent, Parser *parser){
+	size_t save = parser->next;
+	AST *assign = NULL;
+	if(
+			(parser->next = save, assign = parse_assignment_lvalue(pa, parent, parser)) ||
+			(parser->next = save, assign = parse_assignment_unpack(pa, parent, parser))
+		)
+	{ return assign; }
+	return NULL;
 }
 
 AST *parse_while_stmt(Arena *pa, AST *parent, Parser *parser){
@@ -2501,9 +2666,14 @@ void ast_print(AST *ast, int level){
           printf("%sCONTINUE\n", buf);
           break;
         }
+				// Assignments
 				printf("%sSTMT:\n", buf);
 				fill_indent(level + 1, buf);
-				printf("%sSRC:  %s\n", buf, ast->as.statement.dst);
+				if(ast->as.statement.targets){
+					printf("%sSRC:\n", buf); 
+					ast_print(ast->as.statement.targets, level + 2);
+				}
+				if(ast->as.statement.dst){ printf("%sSRC:  %s\n", buf, ast->as.statement.dst); }
 				if(ast->as.statement.tensor_indices){
 					printf("%sINDICES:\n", buf);
 					for(AST *idx = ast->as.statement.tensor_indices;
@@ -2546,6 +2716,16 @@ void ast_print(AST *ast, int level){
 		case AST_ID:
 			{
         printf("%sID: %s\n", buf, ast->as.literal.value.id);
+				break;
+			}
+		case AST_SLICE:
+			{
+        printf("%sSLICE:\n", buf);
+				fill_indent(level + 1, buf);
+        printf("%sSTART:%s\n", buf, ast->as.slice.start ? "" : " (none)");
+				if(ast->as.slice.start) ast_print(ast->as.slice.start, level  + 2);
+        printf("%sSTOP:%s\n", buf, ast->as.slice.stop ? "" : " (none)");
+				if(ast->as.slice.stop) ast_print(ast->as.slice.stop, level  + 2);
 				break;
 			}
 		case AST_PARAM:
@@ -2647,7 +2827,6 @@ void ast_print(AST *ast, int level){
 			}
 		// Never built by the parser. Listed instead of a default case,
 		// so -Wswitch still flags any new node type that isn't printed
-		case AST_ARGS_LIST:
 		case AST_NODE_TYPE_COUNT:
 			printf("%s<node type %d>\n", buf, ast->type);
 			break;
@@ -3109,6 +3288,21 @@ char *cat_strings(Arena *a, char *str1, char *str2){
   return new_str;
 }
 
+static void write_value(Out *out, Arena *ta, Environment *e, Value *value, int indent, bool quote_strings);
+
+static char *string_from_value(Arena *a, Environment *e, Value *v){
+	Out out = {.a = a };
+	write_value(&out, a, e, v, 0, false);
+	return out.buf ? out.buf : cstr_clone(a, "");
+}
+
+Value cat_string_value(Arena *a, Environment *e, Value *str, Value *v){
+	return make_string(cat_strings(a, str->value.str, string_from_value(a, e, v)));
+}
+Value cat_value_string(Arena *a, Environment *e, Value *v, Value *str){
+	return make_string(cat_strings(a, string_from_value(a, e, v), str->value.str));
+}
+
 char *string_from_num(Arena *a, double num){
   char *num_str = arena_alloc(a, 32);
   format_number(num_str, 32, num, DISPLAY_SIG);
@@ -3271,7 +3465,7 @@ void poly_aberth_solve(Arena *ta, Polynomial poly, double complex *roots) {
     }
 
     // Scratch memory
-    size_t scratch = arena_save(ta);
+    ArenaMark scratch = arena_save(ta);
     double complex *temp = arena_alloc(
         ta, deg * sizeof(double complex)
     );
@@ -3733,6 +3927,20 @@ bool kwarg_string(Environment *e, const char *fn, size_t kwargc, const KwArg *kw
 		return false;
 	}
 	*out = v->value.str;
+	return true;
+}
+
+// Only returns false if there's an error. If the argument isn't there,
+// it returns true and doesn't write to out.
+bool kwarg_number(Environment *e, const char *fn, size_t kwargc, const KwArg *kwargs,
+		const char *name, double *out){
+	const Value *v = kwarg_get(kwargc, kwargs, name);
+	if(v == NULL) return true;
+	if(v->valueType != VALUE_NUMBER){
+		runtime_error(e, "%s: %s must be a number", fn, name);
+		return false;
+	}
+	*out = v->value.number;
 	return true;
 }
 
@@ -4451,6 +4659,23 @@ Value mul_tensor_tensor(Arena *a, Environment *e, Value *left, Value *right){
 	return make_tensor(out);
 }
 
+Value eq_tensor_tensor(Arena *a, Environment *e, Value *left, Value *right){
+	Tensor x = left->value.tensor;
+	Tensor y = right->value.tensor;
+
+	if(x.ndim != y.ndim) return make_boolean(false);
+	for(size_t k = 0; k < x.ndim; k++){ if(x.sizes[k] != y.sizes[k]) return make_boolean(false); }
+
+	size_t indices[MAX_DIMS];
+	for(size_t d = 0; d < x.count; d++){
+		tensor_unravel_index(&x, indices, d);
+		if(tensor_get_cx(&x, tensor_get_offset(&x, indices)) !=
+			 tensor_get_cx(&y, tensor_get_offset(&y, indices))){ return make_boolean(false); }
+	}
+	
+	return make_boolean(true);
+}
+
 
 
 //------------ Broadcasting --------------
@@ -4655,7 +4880,7 @@ static const BinaryFn binop_dispatch[OP_TYPE_LIST_COUNT][VALUE_TYPE_COUNT][VALUE
 			[VALUE_TENSOR]            = broadcast_add,
 			[VALUE_POLYNOMIAL]        = add_num_poly,
 			[VALUE_TRANSFER_FUNCTION] = add_num_tf,
-			[VALUE_STRING]            = cat_num_str,
+			[VALUE_STRING]            = cat_value_string,
 			[VALUE_NAN]               = op_with_nan,
 		},
 		[VALUE_COMPLEX]              = {
@@ -4665,7 +4890,7 @@ static const BinaryFn binop_dispatch[OP_TYPE_LIST_COUNT][VALUE_TYPE_COUNT][VALUE
 			[VALUE_TENSOR]            = broadcast_add,
 			[VALUE_POLYNOMIAL]        = op_with_nan,
 			[VALUE_TRANSFER_FUNCTION] = op_with_nan,
-			[VALUE_STRING]            = op_with_nan,
+			[VALUE_STRING]            = cat_value_string,
 			[VALUE_NAN]               = op_with_nan,
 		},
 		[VALUE_TENSOR] = {
@@ -4675,6 +4900,7 @@ static const BinaryFn binop_dispatch[OP_TYPE_LIST_COUNT][VALUE_TYPE_COUNT][VALUE
 			[VALUE_TENSOR]            = broadcast_add,
 			[VALUE_POLYNOMIAL]        = op_with_nan,
 			[VALUE_TRANSFER_FUNCTION] = op_with_nan,
+			[VALUE_STRING]            = cat_value_string,
 			[VALUE_NAN]               = op_with_nan,
 		},
 		[VALUE_POLYNOMIAL] = {
@@ -4682,22 +4908,33 @@ static const BinaryFn binop_dispatch[OP_TYPE_LIST_COUNT][VALUE_TYPE_COUNT][VALUE
 			[VALUE_TENSOR]            = op_with_nan,
 			[VALUE_POLYNOMIAL]        = add_poly_poly,
 			[VALUE_TRANSFER_FUNCTION] = add_tf_poly,
+			[VALUE_STRING]            = cat_value_string,
 			[VALUE_NAN]               = op_with_nan,
 		},
     [VALUE_TRANSFER_FUNCTION] = {
 			[VALUE_NUMBER]            = add_num_tf,
-			[VALUE_TENSOR]             = op_with_nan,
+			[VALUE_TENSOR]            = op_with_nan,
 			[VALUE_POLYNOMIAL]        = add_tf_poly,
 			[VALUE_TRANSFER_FUNCTION] = add_tf_tf,
+			[VALUE_STRING]            = cat_value_string,
 			[VALUE_NAN]               = op_with_nan,
     },
 		[VALUE_STRING] = {
-			[VALUE_NUMBER]            = cat_str_num,
-			[VALUE_TENSOR]             = op_with_nan,
-			[VALUE_POLYNOMIAL]        = op_with_nan,
-			[VALUE_TRANSFER_FUNCTION] = op_with_nan,
-			[VALUE_STRING]            = cat_str_str,    
+			[VALUE_NUMBER]            = cat_string_value,
+			[VALUE_COMPLEX]           = cat_string_value,
+			[VALUE_TENSOR]            = cat_string_value,
+			[VALUE_POLYNOMIAL]        = cat_string_value,
+			[VALUE_TRANSFER_FUNCTION] = cat_string_value,
+			[VALUE_BOOLEAN]           = cat_string_value,
+			[VALUE_TUPLE]             = cat_string_value,
+			[VALUE_STRING]            = cat_string_value,    
 			[VALUE_NAN]               = op_with_nan,
+		},
+		[VALUE_TUPLE] = {
+			[VALUE_STRING]            = cat_value_string,    
+		},
+		[VALUE_BOOLEAN] = {
+			[VALUE_STRING]            = cat_value_string,    
 		},
 		[VALUE_NAN] = {
 			[VALUE_NUMBER]            = op_with_nan,
@@ -4942,6 +5179,7 @@ static const BinaryFn binop_dispatch[OP_TYPE_LIST_COUNT][VALUE_TYPE_COUNT][VALUE
 		},
 		[VALUE_TENSOR] = {
 			[VALUE_BOOLEAN] = op_with_nan,
+			[VALUE_TENSOR]  = eq_tensor_tensor,
 		},
 		[VALUE_POLYNOMIAL] = {
 			[VALUE_BOOLEAN] = op_with_nan,
@@ -5129,6 +5367,18 @@ Value make_real_vector(double *data, size_t n){
 	t.sizes[0]   = n;
 	t.strides[0] = 1;
 	return make_tensor(t);
+}
+
+Value make_real_matrix(double *data, size_t nrow, size_t ncol){
+	Tensor T = {0};
+	T.dtype   = DTYPE_REAL;
+	T.data.re = data;
+	T.count   = nrow * ncol;
+	T.ndim    = 2;
+	T.sizes[0] = nrow; T.sizes[1] = ncol;
+	T.strides[0] = ncol;  T.strides[1] = 1;
+	
+	return make_tensor(T);
 }
 
 typedef double         (*RealFn)       (double);
@@ -5326,23 +5576,37 @@ Value native_len(NATIVE_PARAMS){
 }
 
 Value native_push(NATIVE_PARAMS){ 
-  Value tens = argv[0];
+  Value cont = argv[0];
   Value val  = argv[1];
+
+	if(cont.valueType == VALUE_TUPLE){
+		Tuple *tuple = &cont.value.tuple;
+		size_t len   = tuple->size + 1;
+		Value *items = arena_alloc(a, len * sizeof(Value));
+		for(size_t i = 0; i < tuple->size; i++) items[i] = tuple->items[i];
+		items[tuple->size] = val;
+		Tuple new_tuple = {
+			.items = items,
+			.size  = len
+		};
+		return make_tuple(new_tuple);
+	}
+
   if(
-      tens.valueType != VALUE_TENSOR ||
+      cont.valueType != VALUE_TENSOR ||
       (val.valueType != VALUE_NUMBER && val.valueType != VALUE_COMPLEX)
     )
   {
-    runtime_error(e, "push: expected an array and a number");
+    runtime_error(e, "push: expected an array or a tuple");
     return make_nan();
   }
-	if(tens.value.tensor.ndim != 1){
+	if(cont.value.tensor.ndim != 1){
     runtime_error(e, "push: expected a 1D array");
     return make_nan();
 	}
 
 	Tensor new_t;
-	Tensor old_t           = tens.value.tensor;
+	Tensor old_t           = cont.value.tensor;
 	size_t sizes[MAX_DIMS] = {0};
 	size_t len             = old_t.count + 1;
 	sizes[0]               = len;
@@ -6194,13 +6458,15 @@ Value eval_binop(Arena *a, Environment *e, AST *op, Value *raw_left, Value *raw_
 
 	Value tmp_l, tmp_r;
 	if(op_is_arithmetic(op->as.binop.op)){
-		if(left->valueType == VALUE_BOOLEAN){
-			tmp_l = promote_bool_to_number(left);
-			left = &tmp_l;
-		}
-		if(right->valueType == VALUE_BOOLEAN){
-			tmp_r = promote_bool_to_number(right);
-			right = &tmp_r;
+		if(left->valueType != VALUE_STRING && right->valueType != VALUE_STRING){ // Keeps printing nice
+			if(left->valueType == VALUE_BOOLEAN){
+				tmp_l = promote_bool_to_number(left);
+				left = &tmp_l;
+			}
+			if(right->valueType == VALUE_BOOLEAN){
+				tmp_r = promote_bool_to_number(right);
+				right = &tmp_r;
+			}
 		}
 	}
 	BinaryFn fn = binop_dispatch[op->as.binop.op][left->valueType][right->valueType];
@@ -6243,6 +6509,7 @@ bool name_in_list(const char *name, const char *const *list){
 	}
 	return false;
 }
+
 
 Value call_function(Arena *ta, Environment *e, char *script_path, const char *name,
 										Value *fun, size_t argc, Value *args, size_t kwargc,
@@ -6345,7 +6612,8 @@ Value call_function(Arena *ta, Environment *e, char *script_path, const char *na
 
 	// Push a new environment for the function scope
 
-  size_t scratch = arena_save(e->frame);
+  ArenaMark scratch = arena_save(e->frame);
+	ArenaMark t_mark  = arena_save(ta);
 	Environment *new_env = push_env(e);
 
 	// Set its argument values to those evaluated before
@@ -6362,6 +6630,7 @@ Value call_function(Arena *ta, Environment *e, char *script_path, const char *na
   }
   if(errors != e->run_stats->runtime_errors){
     arena_restore(e->frame, scratch);
+    arena_restore(ta, t_mark);
     return make_nan();
   }
 
@@ -6371,16 +6640,22 @@ Value call_function(Arena *ta, Environment *e, char *script_path, const char *na
 
   if(out == EXEC_ERROR){
     arena_restore(e->frame, scratch);
+		arena_restore(ta, t_mark);
     return make_nan();
   }
 
   if(out == EXEC_BREAK || out == EXEC_CONTINUE){
     runtime_error(e, "%s outside a loop", out == EXEC_BREAK ? "break" : "continue");
     arena_restore(e->frame, scratch);
+    arena_restore(ta, t_mark);
     return make_nan();
   }
 
   Value escaped = value_clone(ta, &result);
+  arena_restore(e->frame, scratch);
+	Value parked  = value_clone(e->frame, &escaped);
+	arena_restore(ta, t_mark);
+	escaped       = value_clone(ta, &parked);
   arena_restore(e->frame, scratch);
 	return escaped;
 }
@@ -6390,6 +6665,63 @@ Value call_function(Arena *ta, Environment *e, char *script_path, const char *na
 //    Printing
 //
 //============================== 
+
+// This helper always makes sure we have enough space
+// in the buffer for writing
+static void out_reserve(Out *o, size_t amount){
+	size_t need = o->len + amount + 1;
+	if(need <= o->cap) return;
+	size_t new_cap = o->cap ? o->cap : 64;
+	while(new_cap < need) new_cap *= 2;
+	char *new_buf = arena_alloc(o->a, new_cap);
+	if(o->len) memcpy(new_buf, o->buf, o->len);
+	o->buf = new_buf;
+	o->cap = new_cap;
+}
+
+void out_putc(Out *o, char c){
+	if(o->file) { fputc(c, o->file); return; }
+	out_reserve(o, 1);
+	o->buf[o->len++] = c;
+	o->buf[o->len] = '\0';
+}
+
+void out_puts(Out *o, const char *s){
+	if(o->file) { fputs(s, o->file); return; }
+	size_t n = strlen(s);
+	out_reserve(o, n);
+	memcpy(o->buf + o->len, s, n);
+	o->len         += n;
+	o->buf[o->len]  = '\0';
+}
+
+void out_printf(Out *o, const char *fmt, ...) __attribute__((format(AKTUA_PRINTF, 2, 3)));
+void out_printf(Out *o, const char *fmt, ...) {
+	va_list args;
+	va_start(args, fmt);
+	
+	if(o->file){
+		vfprintf(o->file, fmt, args);
+		va_end(args);
+		return;
+	}
+
+	// The well-known measure-then-write pattern:
+	// first we measure
+	va_list copy;
+	va_copy(copy, args);
+	int n = vsnprintf(NULL, 0, fmt, copy);
+	va_end(copy);
+
+	// Then we write
+	if(n > 0) {
+		out_reserve(o, (size_t)n);
+		vsnprintf(o->buf + o->len, (size_t)n + 1, fmt, args);
+		o->len += (size_t)n;
+	}
+	va_end(args);
+}
+
 
 int format_complex(char *buf, size_t n, double complex z, int sig, bool compact){
   char re_buf[32], im_buf[32];
@@ -6417,30 +6749,30 @@ int tensor_max_width(Tensor *t){
   return width;
 }
 
-void write_tensor_element(FILE *out, const Tensor *t, size_t off, int width){
+void write_tensor_element(Out *out, const Tensor *t, size_t off, int width){
   char buf[80];
   format_tensor_element(buf, sizeof(buf), t, off);
-  fprintf(out, "%*s", width, buf);
+  out_printf(out, "%*s", width, buf);
 }
 
-void write_tensor_rec(FILE *out, Tensor *t, size_t dim, size_t offset, int width, int indent){
-  fputc('[', out);
+void write_tensor_rec(Out *out, Tensor *t, size_t dim, size_t offset, int width, int indent){
+  out_putc(out, '[');
   for(size_t i = 0; i < t->sizes[dim]; i++){
     size_t off = offset + i * t->strides[dim];
     if(dim == t->ndim - 1) write_tensor_element(out, t, off, width);
     else                   write_tensor_rec(out, t, dim + 1, off, width, indent);
 
     if(i + 1 == t->sizes[dim]) continue;                       // nothing after the last 
-    if(dim == t->ndim - 1){ fputs(", ", out); continue; }      // between numbers in a row
+    if(dim == t->ndim - 1){ out_puts(out, ", "); continue; }      // between numbers in a row
 
-    fputc(',', out);
-    for(size_t k = 0; k < t->ndim - dim - 1; k++) fputc('\n', out);  // newline, plus a 
-    fprintf(out, "%*s", indent + (int)dim + 1, "");               // line up under the 
+    out_putc(out, ',');
+    for(size_t k = 0; k < t->ndim - dim - 1; k++) out_putc(out, '\n');  // newline, plus a 
+    out_printf(out, "%*s", indent + (int)dim + 1, "");               // line up under the 
   }
-  fputc(']', out);
+  out_putc(out, ']');
 }
           
-void write_tensor(FILE *out, Tensor *t, int indent){
+void write_tensor(Out *out, Tensor *t, int indent){
   write_tensor_rec(out, t, 0, 0, tensor_max_width(t), indent);
 }
 
@@ -6454,14 +6786,13 @@ bool is_scalar(Value *v){
 	return true;
 }
 
-static void write_indented(FILE *out, const char *s, int indent){
+static void write_indented(Out *out, const char *s, int indent){
 	for(; *s != '\0'; s++){
-		fputc(*s, out);
-		if(*s == '\n') fprintf(out, "%*s", indent, "");
+		out_putc(out, *s);
+		if(*s == '\n') out_printf(out, "%*s", indent, "");
 	}
 }
 
-static void write_value(FILE *out, Arena *ta, Environment *e, Value *value, int indent, bool quote_strings);
 
 static bool tuple_fits_inline(Tuple *t){
 	for(size_t i = 0; i < t->size; i++){
@@ -6481,33 +6812,33 @@ static bool tuple_fits_inline(Tuple *t){
 //   [1, 2, 3],
 //   [4, 5, 6],
 // )
-static void write_tuple(FILE *out, Arena *ta, Environment *e, Tuple *t, int indent){
+static void write_tuple(Out *out, Arena *ta, Environment *e, Tuple *t, int indent){
 	if(tuple_fits_inline(t)){
-		fputc('(', out);
+		out_putc(out, '(');
 		for(size_t i = 0; i < t->size; i++){
 			write_value(out, ta, e, &t->items[i], indent, true);
-			if(i + 1 < t->size) fputs(", ", out);
+			if(i + 1 < t->size) out_puts(out, ", ");
 		}
-		fputc(')', out);
+		out_putc(out, ')');
 		return;
 	}
 
-	fputs("(\n", out);
+	out_puts(out, "(\n");
 	for(size_t i = 0; i < t->size; i++){
-		fprintf(out, "%*s", indent + 2, "");
+		out_printf(out, "%*s", indent + 2, "");
 		write_value(out, ta, e, &t->items[i], indent + 2, true);
-		fputs(",\n", out);
+		out_puts(out, ",\n");
 	}
-	fprintf(out, "%*s)", indent, "");
+	out_printf(out, "%*s)", indent, "");
 }
 
-static void write_value(FILE *out, Arena *ta, Environment *e, Value *value, int indent, bool quote_strings){
+static void write_value(Out *out, Arena *ta, Environment *e, Value *value, int indent, bool quote_strings){
 	switch(value->valueType){
 		case VALUE_ID:
 			{
 				Value resolved = resolve_variable(ta, e, value);
 				if(resolved.valueType == VALUE_NAN){
-					fputs(value->value.id, out);
+					out_puts(out, value->value.id);
 				}else{
 					write_value(out, ta, e, &resolved, indent, quote_strings);
 				}
@@ -6515,19 +6846,19 @@ static void write_value(FILE *out, Arena *ta, Environment *e, Value *value, int 
 			}
 		case VALUE_NAN:
 			{
-				fputs("nan", out);
+				out_puts(out, "nan");
 				break;
 			}
 		case VALUE_NUMBER:
 			{
         char buf[32];
         format_number(buf, 32, value->value.number, DISPLAY_SIG);
-				fputs(buf, out);
+				out_puts(out, buf);
 				break;
 			}
 		case VALUE_BOOLEAN:
 			{
-				fputs(value->value.boolean ? "true" : "false", out);
+				out_puts(out, value->value.boolean ? "true" : "false");
 				break;
 			}
 		case VALUE_COMPLEX: 
@@ -6538,13 +6869,13 @@ static void write_value(FILE *out, Arena *ta, Environment *e, Value *value, int 
             DISPLAY_SIG, false);
         else                                                  format_number(buf, sizeof(buf),
             creal(z), DISPLAY_SIG);
-        fputs(buf, out);
+        out_puts(out, buf);
         break;
       }
 		case VALUE_STRING:
 			{
-        if(quote_strings) fprintf(out, "\"%s\"", value->value.str);
-        else              fputs(value->value.str, out);
+        if(quote_strings) out_printf(out, "\"%s\"", value->value.str);
+        else              out_puts(out, value->value.str);
 				break;
 			}
 		case VALUE_TENSOR:
@@ -6584,7 +6915,7 @@ static void write_value(FILE *out, Arena *ta, Environment *e, Value *value, int 
               buf
           );
         }
-        fprintf(out, "%s%s", value->value.fun.kind == FN_NATIVE ? "native " : "", buf);
+        out_printf(out, "%s%s", value->value.fun.kind == FN_NATIVE ? "native " : "", buf);
 				break;
 			}
 		case VALUE_TRANSFER_FUNCTION:
@@ -6604,7 +6935,8 @@ static void write_value(FILE *out, Arena *ta, Environment *e, Value *value, int 
 // Prints a single value followed by one newline, without the blank lines
 // that print_value puts around top-level results.
 static void print_value_bare(Arena *ta, Environment *e, Value *value){
-	write_value(stdout, ta, e, value, 0, false);
+	Out out = { .file = stdout };
+	write_value(&out, ta, e, value, 0, false);
 	putchar('\n');
 }
 
@@ -6795,6 +7127,7 @@ void initialize_native_fns(Environment *e){
 static const NativeModule *native_modules[] = {
 	&hydraulics_module,
 	&orbital_module,
+	&ode_module,
 };
 
 int import_native_module(Environment *e, const char *name){
@@ -6947,6 +7280,55 @@ static bool resolve_index(Environment *e, const char *name, Value v, size_t axis
 	return true;
 }
 
+typedef struct {
+	size_t start;
+	size_t len;
+	bool   keep; // Whether we keep the axis. Slices keep it, integers drop it
+} AxisRange;
+
+static bool resolve_slice(Arena *ta, Environment *e, char *script_path, int *silent,
+													const char *name, AST *slice, size_t axis, size_t size,
+													AxisRange *out)
+{
+	double raw_start = 0;
+	if(slice->as.slice.start){
+		Value v = eval_expr(ta, e, script_path, slice->as.slice.start, silent);
+		if(v.valueType != VALUE_NUMBER) { 
+			runtime_error(e, "%s: slice indices must be numbers", name);
+			return false;
+		}
+		if(v.value.number != round(v.value.number)){
+			runtime_error(e, "%s: slice indices must be integers", name);
+			return false;
+		}
+		raw_start = v.value.number;
+		if(v.value.number < 0) raw_start += size;
+	}
+
+	double raw_stop = size;
+	if(slice->as.slice.stop){
+		Value v = eval_expr(ta, e, script_path, slice->as.slice.stop, silent);
+		if(v.valueType != VALUE_NUMBER) { 
+			runtime_error(e, "%s: slice indices must be numbers", name);
+			return false;
+		}
+		if(v.value.number != round(v.value.number)){
+			runtime_error(e, "%s: slice indices must be integers", name);
+			return false;
+		}
+		raw_stop = v.value.number;
+		if(raw_stop < 0) raw_stop += size;
+	}
+	if(!(0 <= raw_start && raw_start <= raw_stop && raw_stop <= size)){
+		runtime_error(e, "%s: indices out of order: expected 0 <= %g <= %g <= %zu", name, raw_start, raw_stop, size);
+		return false;
+	}
+	size_t start = (size_t) raw_start;
+	size_t stop  = (size_t) raw_stop;
+	*out = (AxisRange) {start, stop - start, true};
+	return true;
+}
+
 Value eval_indexing(Arena *ta, Environment *e, char *script_path, AST *indexing, int *silent){
 
   AST *target        = indexing->as.indexing.target;
@@ -6956,45 +7338,81 @@ Value eval_indexing(Arena *ta, Environment *e, char *script_path, AST *indexing,
 	Value target_value = eval_expr(ta, e, script_path, target, silent);
 	if(e->run_stats->runtime_errors != errors) return make_nan();
 
-	size_t n = 0;
-	Value idx[MAX_DIMS];
-	for(AST *node = indexing->as.indexing.first; node != NULL; node = node->next){
-		if(n == MAX_DIMS){
+	if(target_value.valueType == VALUE_TUPLE){
+		AST *node = indexing->as.indexing.first;
+		if(node->next != NULL){
+			runtime_error(e, "Tuples take a single index: %s", name);
+			return make_nan();
+		}
+		Value v = eval_expr(ta, e, script_path, node, silent);
+		if(e->run_stats->runtime_errors != errors) return make_nan();
+		size_t i;
+		if(!resolve_index(e, name, v, 0, target_value.value.tuple.size, &i)) return make_nan();
+		return target_value.value.tuple.items[i];
+	}
+
+	if(target_value.valueType != VALUE_TENSOR) { 
+		runtime_error(e, "Can't index from variable %s", name);
+		return make_nan();
+	}
+
+
+	AxisRange ar[MAX_DIMS];
+	size_t k  = 0;
+	Tensor *t = &target_value.value.tensor;
+	for(AST *node = indexing->as.indexing.first; node != NULL; node = node->next, k++){
+		if(k == t->ndim){
 			runtime_error(e, "Too many indices");
 			return make_nan();
 		}
-		idx[n++] = eval_expr(ta, e, script_path, node, silent);
+
+		if(node->type == AST_SLICE){
+			if(!resolve_slice(ta, e, script_path, silent, name, node, k, t->sizes[k], &ar[k])) return make_nan();
+		}else{
+			Value v = eval_expr(ta, e, script_path, node, silent);
+			if(e->run_stats->runtime_errors != errors) return make_nan();
+			size_t i;
+			if(!resolve_index(e, name, v, k, t->sizes[k], &i)) return make_nan();
+			ar[k] = (AxisRange) { i, 1, false};
+		}
 		if(e->run_stats->runtime_errors != errors) return make_nan();
 	}
 
-	if(target_value.valueType == VALUE_TENSOR){
-		Tensor *t = &target_value.value.tensor;
-		if(n != t->ndim){
-			runtime_error(e, "%s has %zu dimensions, got %zu indices", name, t->ndim, n);
-			return make_nan();
-		}
+	// This is for supporting shortcuts like: M[1] = M[1,:,:,:]
+	for(; k < t->ndim; k++) ar[k] = (AxisRange){ 0, t->sizes[k], true };
+	size_t out_sizes[MAX_DIMS];
+	size_t out_ndim = 0;
+	for(size_t j = 0; j < t->ndim; j++) if(ar[j].keep) out_sizes[out_ndim++] = ar[j].len;
+
+	if(out_ndim == 0) { // Every index was an integer (no slices)
 		size_t off = 0;
-		for(size_t k = 0; k < n; k++){
-			size_t i;
-			if(!resolve_index(e, name, idx[k], k, t->sizes[k], &i)) return make_nan();
-			off += i * t->strides[k];
-		}
+		for(size_t j = 0; j < t->ndim; j++) off += ar[j].start * t->strides[j];
 		if(t->dtype == DTYPE_COMPLEX) return make_complex(t->data.cx[off]);
 		return make_num(t->data.re[off]);
 	}
 
-	if(target_value.valueType == VALUE_TUPLE){
-		if(n != 1){
-			runtime_error(e, "Tuples take a single index: %s", name);
-			return make_nan();
-		}
-		size_t i;
-		if(!resolve_index(e, name, idx[0], 0, target_value.value.tuple.size, &i)) return make_nan();
-		return target_value.value.tuple.items[i];
-	}
+	// Gathering the output tensor
+	Tensor out;
+	if(tensor_init(ta, &out, out_ndim, out_sizes, t->dtype) != 0) return make_nan();
 
-	runtime_error(e, "Can't index from variable %s", name);
-	return make_nan();
+	size_t out_idx[MAX_DIMS];
+	size_t src[MAX_DIMS];
+	for(size_t j = 0; j < out.count; j++){
+		// Which output element is this?
+		tensor_unravel_index(&out, out_idx, j);
+
+		// Where did it come from? Dropped axes stay at start,
+		// kept axes advance with the next output coordinate
+		size_t p = 0;
+		for(size_t d = 0; d < t->ndim; d++)
+			src[d] = ar[d].start + (ar[d].keep ? out_idx[p++] : 0);
+
+		size_t to   = tensor_get_offset(&out, out_idx);
+		size_t from = tensor_get_offset(t, src);
+		if(t->dtype == DTYPE_COMPLEX) out.data.cx[to] = t->data.cx[from];
+		else                          out.data.re[to] = t->data.re[from];
+	}
+	return make_tensor(out);
 }
 
 Value eval_array(Arena *ta, Environment *e, char *script_path, AST *array, int *silent){
@@ -7239,7 +7657,7 @@ int eval_tensor_assignment(Arena *ta, Environment *e, char *script_path, AST *st
 	size_t *sizes      = tensor->value->value.tensor.sizes;
 	DType dtype        = tensor->value->value.tensor.dtype;
 
-	size_t save        = ta->offset;
+	ArenaMark save     = arena_save(ta);
 
 	for(
 			AST *index = stmt->as.statement.tensor_indices;
@@ -7249,6 +7667,10 @@ int eval_tensor_assignment(Arena *ta, Environment *e, char *script_path, AST *st
 	{
 		if(index_count >= ndim){
 			runtime_error(e, "%s has %zu dimensions, got more indices", dst, ndim);
+			return 1;
+		}
+		if(index->type == AST_SLICE){
+			runtime_error(e, "%s: assigning to slices coming soon :)", dst);
 			return 1;
 		}
 		Value idx_value = eval_expr(ta, e, script_path, index, silent);
@@ -7286,8 +7708,7 @@ int eval_tensor_assignment(Arena *ta, Environment *e, char *script_path, AST *st
 
 	tensor->value->value.tensor.dtype = final_dtype;
 
-	ta->offset = save;
-
+	arena_restore(ta, save);
 	return 0;
 }
 
@@ -7308,6 +7729,61 @@ int eval_variable_assignment(Arena *ta, Environment *e, char *script_path, AST *
 }
 
 
+ExecStatus eval_unpack(Arena *ta, Environment *e, char *script_path, AST *stmt, int *silent){
+	AST *targets = stmt->as.statement.targets;
+	bool declare = stmt->statement_type == STATEMENT_DECL_ASSIGN;
+
+	// Checking if all variables exist
+	if(stmt->statement_type == STATEMENT_ASSIGN){
+		for(
+				AST *item  = targets->as.tuple.first;
+				item      != NULL;
+				item       = item->next
+		)
+		{
+			if(!env_find_local(e, item->as.literal.value.id)){
+				runtime_error(e, "variable '%s' is undefined", item->as.literal.value.id);
+				return EXEC_ERROR;
+			}
+		}
+	}
+
+	// Evaluate the expression (the rhs)
+	ArenaMark scratch = arena_save(ta);
+	size_t errors  = e->run_stats->runtime_errors;
+	Value value    = eval_expr(ta, e, script_path, stmt->as.statement.expr, silent);
+	if(e->run_stats->runtime_errors != errors){
+		arena_restore(ta, scratch);
+		return EXEC_ERROR;
+	}
+	if(value.valueType != VALUE_TUPLE){
+		runtime_error(e, "can only destructure tuples");
+		arena_restore(ta, scratch);
+		return EXEC_ERROR;
+	}
+	if(value.value.tuple.size != targets->as.tuple.size){
+		runtime_error(e, "tuple sizes must match: expected %zu, got %zu", 
+				targets->as.tuple.size, value.value.tuple.size);
+		arena_restore(ta, scratch);
+		return EXEC_ERROR;
+	}
+
+	size_t i = 0;
+	for(
+			AST *item  = stmt->as.statement.targets->as.tuple.first;
+			item      != NULL;
+			item       = item->next, i++
+		 )
+	{
+		Value saved = value_clone(env_storage(e), &value.value.tuple.items[i]);
+		if(declare) env_declare_variable(e, item->as.literal.value.id, &saved) ;
+		else env_set_variable(e, item->as.literal.value.id, &saved);
+	}
+
+	arena_restore(ta, scratch);
+	return EXEC_OK;
+}
+
 ExecStatus eval_stmt(
 		Arena* ta,
 		Environment *e,
@@ -7324,6 +7800,12 @@ ExecStatus eval_stmt(
 			if(!silent && e->run_stats->runtime_errors == errors) print_value(ta, e, &result);
     }
 		return 0;
+	}
+
+	if(stmt->statement_type == STATEMENT_DECL_ASSIGN || stmt->statement_type == STATEMENT_ASSIGN){
+		if(stmt->as.statement.targets){
+			return eval_unpack(ta, e, script_path, stmt, &silent);
+		}
 	}
 
 	if(stmt->statement_type == STATEMENT_DECL_ASSIGN){
@@ -7400,7 +7882,7 @@ ExecStatus eval_stmt(
 
     char *id = stmt->as.for_stmt.id->as.literal.value.id;
     for(size_t i = 0; i < it->count; i++){
-      size_t scratch = arena_save(ta);   // iterable lives below this mark, so it survives
+      ArenaMark scratch = arena_save(ta);   // iterable lives below this mark, so it survives
 
       size_t off = i * it->strides[0];
       Value item = it->dtype == DTYPE_COMPLEX ? make_complex(it->data.cx[off])
@@ -7430,7 +7912,7 @@ ExecStatus eval_stmt(
 
 	if(stmt->statement_type == STATEMENT_WHILE){
 		while(1){
-			size_t scratch = arena_save(ta);
+			ArenaMark scratch = arena_save(ta);
 
 			Value cond = eval_expr(ta, e, script_path, stmt->as.while_stmt.expr, &silent);
 			if(cond.valueType != VALUE_NUMBER && cond.valueType != VALUE_BOOLEAN){
@@ -7558,6 +8040,172 @@ size_t trim_end(char *str){
 
 	return strlen(str);
 }
+
+//============================== 
+//
+//    Scope
+//
+//============================== 
+
+void resolve(AST *node){
+	if(node == NULL) return;
+	switch(node->type){
+		case AST_PROGRAM:
+			{
+				for(AST *current = node->as.program.statement_list;
+						current != NULL;
+						current = current->next){ resolve(current); }
+				break;
+			}
+		case AST_ID: 
+			{ 
+				break; 
+			}
+		case AST_LITERAL: { break; }
+		case AST_UNARY_OP:
+			{
+				resolve(node->as.unop.arg);
+				break;
+			}
+		case AST_BINARY_OP:
+			{
+				resolve(node->as.binop.left);
+				resolve(node->as.binop.right);
+				break;
+			}
+		case AST_POSTFIX_OP:
+			{
+				resolve(node->as.postfix_op.target);
+				break;
+			}
+		case AST_ARRAY:
+			{
+				for(AST *current = node->as.array.first;
+						current != NULL;
+						current = current->next){ resolve(current); }
+				break;
+			}
+		case AST_INDEXING:
+			{
+				resolve(node->as.indexing.target);
+				for(AST *current = node->as.indexing.first;
+						current != NULL;
+						current = current->next){ resolve(current); }
+				break;
+			}
+		case AST_SLICE:
+			{
+				
+				resolve(node->as.slice.start);
+				resolve(node->as.slice.stop);
+				break;
+			}
+		case AST_TUPLE:
+			{
+				for(AST *current = node->as.tuple.first;
+						current != NULL;
+						current = current->next){ resolve(current); }
+				break;
+			}
+		case AST_ROW:
+			{
+				for(AST *current = node->as.row.first;
+						current != NULL;
+						current = current->next){ resolve(current); }
+				break;
+			}
+		case AST_STATEMENT_LIST:
+			{
+				for(AST *current = node->as.statement_list.first;
+						current != NULL;
+						current = current->next){ resolve(current); }
+				break;
+			}
+		case AST_CALL:
+			{
+				resolve(node->as.call.callee);
+				for(AST *current = node->as.call.first_arg;
+						current != NULL;
+						current = current->next){ resolve(current); }
+				break;
+			}
+		case AST_FN_CALL:
+			{
+				for(AST *current = node->as.fn_call.first_arg;
+						current != NULL;
+						current = current->next){ resolve(current); }
+				break;
+			}
+		case AST_PARAM:
+			{
+				resolve(node->as.param.default_value);
+				break;
+			}
+		case AST_KWARG:
+			{
+				resolve(node->as.call_arg.value);
+				break;
+			}
+		case AST_STATEMENT:
+			{
+				switch(node->statement_type){
+					case STATEMENT_WHILE:
+						{
+							resolve(node->as.while_stmt.expr);
+							resolve(node->as.while_stmt.block);
+							break;
+						}
+					case STATEMENT_IF:
+						{
+							resolve(node->as.if_stmt.condition);
+							resolve(node->as.if_stmt.if_block);
+							resolve(node->as.if_stmt.else_block);
+							break;
+						}
+					case STATEMENT_FOR:
+						{
+							resolve(node->as.for_stmt.expr);
+							resolve(node->as.for_stmt.id);
+							resolve(node->as.for_stmt.block);
+							break;
+						}
+					case STATEMENT_EXPR: { break; } // The expression node IS the statement
+					case STATEMENT_ASSIGN:
+						{
+							resolve(node->as.statement.expr);
+							resolve(node->as.statement.targets);
+							for(AST *index = node->as.statement.tensor_indices;
+									index != NULL;
+									index = index->next){ resolve(index); }
+							break;
+						}
+					case STATEMENT_DECL_ASSIGN:
+						{
+							resolve(node->as.statement.expr);
+							resolve(node->as.statement.targets);
+							for(AST *index = node->as.statement.tensor_indices;
+									index != NULL;
+									index = index->next){ resolve(index); }
+							break;
+						}
+					case STATEMENT_FUNCTION_DEF:
+						{
+							for(AST *param = node->as.fn_def.params;
+									param != NULL;
+									param = param->next){ resolve(param); }
+							resolve(node->as.fn_def.block);
+							break;
+						}
+					case STATEMENT_RETURN: { resolve(node->as.statement.expr); break; }
+					case STATEMENT_BREAK: break;
+					case STATEMENT_CONTINUE: break;
+				}
+				break;
+			}
+		case AST_NODE_TYPE_COUNT: { UNREACHABLE("resolve"); break; }
+	}
+}
+
 
 //============================== 
 //
@@ -7719,10 +8367,10 @@ int launch_repl(Arena *ta, Environment *e, char *script_path, bool quiet){
 		pending[pending_len]   = '\0'; 
 
     // Tokenization and parsing use the permanent arena
-		size_t scratch = e->persistent->offset;
-    AST *ast       = arena_alloc(e->persistent, sizeof(AST));
-    int result     = parse_source(e,  pending, pending_len, ast, true);
-		if(result != PARSE_OK) e->persistent->offset = scratch;
+		ArenaMark scratch = arena_save(e->persistent);
+    AST *ast          = arena_alloc(e->persistent, sizeof(AST));
+    int result        = parse_source(e,  pending, pending_len, ast, true);
+		if(result != PARSE_OK) arena_restore(e->persistent, scratch);
 
 		if(result == PARSE_INCOMPLETE) continue;
 
@@ -7730,6 +8378,8 @@ int launch_repl(Arena *ta, Environment *e, char *script_path, bool quiet){
 		pending[0]  = '\0';
 
     if(result != PARSE_OK) continue;
+
+		resolve(ast);
 
     // Evaluation uses temporary memory
     SCRATCH_SCOPE(ta){
@@ -7819,6 +8469,8 @@ int run_program(Arena *ta, Environment *e, FILE *f, char *script_path){
   parse_code   = parse_source(e,  buffer, len, ast, false);
 
   // ast_print(ast, 0);
+
+	if(parse_code == 0) resolve(ast);
 
   // Evaluation uses temporary memory
   SCRATCH_SCOPE(ta){
