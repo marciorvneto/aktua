@@ -4739,16 +4739,28 @@ int as_operand(Value *v, Operand *out){
 // stride(A):   (9,3,1)
 // stride(B):   (0,1,0)
 
-int broadcast_shape(Operand *x, Operand *y, size_t *nd_out, size_t *sizes_out){
-	size_t nd = x->ndim > y->ndim ? x->ndim : y->ndim;
+int broadcast_kernel(
+		size_t xdim,
+		size_t ydim,
+		size_t *xsizes,
+		size_t *ysizes,
+		size_t *nd_out,
+		size_t *sizes_out
+		)
+{
+	size_t nd = xdim > ydim ? xdim : ydim;
 	for(size_t i = 0; i < nd; i++)	{
-		size_t xs = i < x->ndim ? x->sizes[x->ndim - 1 - i] : 1;
-		size_t ys = i < y->ndim ? y->sizes[y->ndim - 1 - i] : 1;
+		size_t xs = i < xdim ? xsizes[xdim - 1 - i] : 1;
+		size_t ys = i < ydim ? ysizes[ydim - 1 - i] : 1;
 		if(xs != ys && xs != 1 && ys != 1) return 1; // Incompatible
 		sizes_out[nd - 1 - i] = (xs == 1) ? ys : xs;
 	}
 	*nd_out = nd;
 	return 0;
+}
+
+int broadcast_shape(Operand *x, Operand *y, size_t *nd_out, size_t *sizes_out){
+	return broadcast_kernel(x->ndim, y->ndim, x->sizes, y->sizes, nd_out, sizes_out);
 }
 
 void broadcast_view(Operand *v, size_t nd, const size_t *sizes){
@@ -4869,6 +4881,14 @@ bool op_is_arithmetic(OpType op){
 }
 
 
+static const IrOp binop_to_ir[OP_TYPE_LIST_COUNT] = {
+	[OP_PLUS]  = IR_ADD,
+	[OP_MINUS] = IR_SUB,
+	[OP_MUL]   = IR_MUL,
+	[OP_DIV]   = IR_DIV,
+	[OP_POW]   = IR_POW,
+	[OP_TMUL]  = IR_MATMUL,
+};
 
 static const BinaryFn binop_dispatch[OP_TYPE_LIST_COUNT][VALUE_TYPE_COUNT][VALUE_TYPE_COUNT] = {
 	[OP_PLUS] = {
@@ -6417,6 +6437,17 @@ Value eval_unop(Arena *a, Environment *e, AST *op, Value *arg_given){
 		tmp = promote_bool_to_number(arg);
 		arg = &tmp;
 	}
+
+	if(arg->valueType == VALUE_TRACER){
+		switch (op->as.binop.op) {
+			case OP_PLUS: return *arg; // No need to do anything, +x is just x
+			case OP_MINUS: return tracer_unop(e, IR_NEG, arg);
+			default:
+				runtime_error(e, "This operator can't be used on traced values");
+				return make_nan();
+		}
+	}
+
 	UnaryFn fn = unop_dispatch[op->as.binop.op][arg->valueType];
 
 	if(!fn){
@@ -6468,6 +6499,17 @@ Value eval_binop(Arena *a, Environment *e, AST *op, Value *raw_left, Value *raw_
 			}
 		}
 	}
+
+	// Check if we're dealing with tracers
+	if(left->valueType == VALUE_TRACER || right->valueType == VALUE_TRACER){
+		IrOp ir_op = binop_to_ir[op->as.binop.op];
+		if(ir_op == IR_NONE){
+			runtime_error(e, "This operator can't be used on traced values");
+			return make_nan();
+		}
+		return tracer_binop(e, ir_op, left, right);
+	}
+
 	BinaryFn fn = binop_dispatch[op->as.binop.op][left->valueType][right->valueType];
 
 	if(!fn){

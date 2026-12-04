@@ -111,6 +111,7 @@ typedef struct {
   size_t             argc_max;
 } NativeFunctionData;
 
+
 //=============================================
 //
 //   Dispatcher types and native functions
@@ -184,6 +185,7 @@ Value make_complex(double complex num);
 Value make_tensor(Tensor tens);
 Value make_function(Function fun);
 Value value_clone(Arena *a, Value *v);
+Tensor clone_tensor(Arena *a, Tensor *old);
 
 inline static char *cstr_clone(Arena *a, const char *cstr){
 	size_t len  = strlen(cstr);
@@ -201,10 +203,13 @@ bool kwarg_number(Environment *e, const char *fn, size_t kwargc, const KwArg *kw
 
 // ----------- Tensor helpers -----------------
 
-int as_real_vector(Arena *a, Value *v, double **data, size_t *n);
+int   as_real_vector(Arena *a, Value *v, double **data, size_t *n);
 Value make_real_vector(double *data, size_t n);
 Value make_real_matrix(double *data, size_t nrow, size_t ncol);
 Value make_tuple(Tuple tuple);
+int   broadcast_kernel(size_t xdim, size_t ydim,
+		                 size_t *xsizes, size_t *ysizes,
+		                 size_t *nd_out, size_t *sizes_out);
 
 //============================== 
 //
