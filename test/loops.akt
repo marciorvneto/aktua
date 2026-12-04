@@ -2,12 +2,15 @@ import("test.akt")
 
 // ---------- Basic iteration ----------
 
+let i = 99
+for i in range(0, 5) { }
+assert(i == 99, "loop variable shadows the outer one and ends with the loop")
+
 let total = 0
 for i in range(0, 5) {
   total = total + i
 }
 assert(total == 10, "sum over range")
-assert(i == 4, "loop variable keeps its last value")
 
 let product = 1
 for x in [2, 3, 4] {

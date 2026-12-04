@@ -7880,34 +7880,34 @@ ExecStatus eval_stmt(
     } 
     Tensor *it = &iterable.value.tensor;
 
-    char *id = stmt->as.for_stmt.id->as.literal.value.id;
+
+    char *id    = stmt->as.for_stmt.id->as.literal.value.id;
+		size_t mark = e->num_vars;  // The loop variable "block" so it doesn't spill out
+		Value none  = make_num(0);
+		env_alloc_variable(e, id, &none);
+		Value *loop_var = e->vars[mark].value;
+
+		ExecStatus status = EXEC_OK;
     for(size_t i = 0; i < it->count; i++){
       ArenaMark scratch = arena_save(ta);   // iterable lives below this mark, so it survives
 
       size_t off = i * it->strides[0];
-      Value item = it->dtype == DTYPE_COMPLEX ? make_complex(it->data.cx[off])
+      *loop_var = it->dtype == DTYPE_COMPLEX ? make_complex(it->data.cx[off])
                                               : make_num(it->data.re[off]);
-      env_set_variable(e, id, &item);
 
       Value body_result;
-      ExecStatus status = eval_block(ta, e, script_path, stmt->as.for_stmt.block, &body_result);
-      if(status == EXEC_RETURN){
-        if(result_out) *result_out = body_result;   // don't restore: it may point into ta
-        return EXEC_RETURN;
+      status = eval_block(ta, e, script_path, stmt->as.for_stmt.block, &body_result);
+      if(status == EXEC_RETURN && result_out){
+				*result_out = body_result;   // don't restore: it may point into ta
       } 
-      if(status == EXEC_BREAK){
-        arena_restore(ta, scratch);
-        return EXEC_OK;
-      }
-      if(status == EXEC_CONTINUE){
-        arena_restore(ta, scratch);
-        continue;
-      }
-      if(status != EXEC_OK) return status;
+			if(status == EXEC_RETURN || status == EXEC_ERROR) break;
 
-      arena_restore(ta, scratch);
-    }   
-    return EXEC_OK;
+			arena_restore(ta, scratch);
+      if(status == EXEC_BREAK){ status = EXEC_OK; break; }
+			status = EXEC_OK;
+    }
+		e->num_vars = mark;
+    return status;
   }
 
 	if(stmt->statement_type == STATEMENT_WHILE){
