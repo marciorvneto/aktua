@@ -38,7 +38,7 @@ endif
 
 AKTUA  = build/aktua$(EXE)
 
-SRC = main.c interpreter.c lineedit.c platform.c plot.c $(wildcard native/*.c)
+SRC = main.c interpreter.c lineedit.c platform.c plot.c ir.c $(wildcard native/*.c)
 
 TEST_RUN = AKTUA_NO_VIEWER=1 WSLENV=AKTUA_NO_VIEWER ./$(AKTUA)
 TEST_DEPS ?= aktua

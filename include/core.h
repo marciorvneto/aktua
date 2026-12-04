@@ -1,10 +1,14 @@
 #ifndef AKTUA_CORE_H
 #define AKTUA_CORE_H
 
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdbool.h>
 #include <complex.h>
+
+#define ALIGNMENT 16 	// Might change that in the future
+#define ALIGN_ALLOC(offset, align) ((offset + ((align) - 1)) & (~((align) - 1))) // Alignment trick
 
 #define LEN(x) (sizeof((x))/sizeof((x)[0]))
 #define UNREACHABLE(x) do { fprintf(stderr, "Unreachable: " x "\n"); exit(1); } while(0)
@@ -57,6 +61,7 @@ typedef enum {
 	// Things to think about
 	VALUE_TUPLE,
 	VALUE_TENSOR,
+	VALUE_TRACER, // For the SSA IR
 	VALUE_TYPE_COUNT
 } ValueType;
 
@@ -123,8 +128,8 @@ struct NativeFn {
   size_t              argc_min;
   size_t              argc_max;
 	const char *const  *kwargs;
+	uint8_t             ir_op; // the SSA IR operation corresponding to this function, if it exists
 };
-
 
 typedef struct {
   FunctionKind kind; 
@@ -133,6 +138,15 @@ typedef struct {
     NativeFunctionData native_data;
   };
 } Function;
+
+typedef uint32_t IrId;
+typedef struct IrGraph IrGraph;
+
+typedef struct {
+	IrGraph *graph;
+	IrId     id;
+	uint32_t generation;
+} Tracer;
 
 struct Value {
 	ValueType valueType;
@@ -147,6 +161,7 @@ struct Value {
 		Tensor           tensor;
 		Tuple            tuple;
     Function         fun;
+		Tracer           tracer;
 	} value;
 };
 

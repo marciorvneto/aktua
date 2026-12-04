@@ -17,14 +17,13 @@
 #include "platform.h"
 #include "lineedit.h"
 #include "core.h"
+#include "ir.h"
 #include "plot.h"
 
 #define AKTUA_VERSION "0.4.0"
 #define DISPLAY_SIG 6
 
 #define POLY_CANCEL_TOL (64 * DBL_EPSILON)
-#define ALIGNMENT 16 	// Might change that in the future
-#define ALIGN_ALLOC(offset, align) ((offset + ((align) - 1)) & (~((align) - 1))) // Alignment trick
 #define ENV_INITIAL_VARS 64
 
 #define GCD_TOL 1e-9
@@ -6287,9 +6286,9 @@ Value native_complex(NATIVE_PARAMS){
         N(impulse,    2)                  \
         N(step,       2)                  \
         N(zvar,       1)
-#define N(name, argc) { #name, native_##name, argc, argc },
-#define NV(name, argc_min, argc_max) { #name, native_##name, argc_min, argc_max },
-#define NVK(name, argc_min, argc_max, kws) { #name, native_##name, argc_min, argc_max, kws },
+#define N(name, argc) { #name, native_##name, argc, argc, NULL, IR_NONE },
+#define NV(name, argc_min, argc_max) { #name, native_##name, argc_min, argc_max, NULL, IR_NONE },
+#define NVK(name, argc_min, argc_max, kws) { #name, native_##name, argc_min, argc_max, kws, IR_NONE},
 #define M(name, rf, cf, rcf) N(name, 1)
 #define R(name, reducer_fn, init, empty_ok) N(name, 1)
 static const NativeFn natives[] = { NATIVE_FNS_LIST };
