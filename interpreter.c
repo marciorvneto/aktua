@@ -1013,7 +1013,6 @@ int tokenize(Arena *a, const char *line, size_t n, Token *tokens , size_t *num_t
 	      X(AST_CALL)           \
 	      X(AST_SLICE)          \
 	      X(AST_KWARG)          \
-	      X(AST_ARGS_LIST)      \
 	      X(AST_NODE_TYPE_COUNT)
 				
 typedef enum {
@@ -2215,7 +2214,7 @@ AST *parse_assignment_lvalue(Arena *pa, AST *parent, Parser *parser){
 			case TOK_DIV_EQ:   op = OP_DIV;   break;
 			case TOK_MOD_EQ:   op = OP_MOD;   break;
 			case TOK_CARET_EQ: op = OP_POW;   break;
-			default: UNREACHABLE("compound assignment op")
+			default: UNREACHABLE("compound assignment op");
 		}
 		AST *binop              = ast_make_binop(pa, op);
 		binop->as.binop.left    = lvalue_as_expr(pa, stmt);
@@ -2828,7 +2827,6 @@ void ast_print(AST *ast, int level){
 			}
 		// Never built by the parser. Listed instead of a default case,
 		// so -Wswitch still flags any new node type that isn't printed
-		case AST_ARGS_LIST:
 		case AST_NODE_TYPE_COUNT:
 			printf("%s<node type %d>\n", buf, ast->type);
 			break;
@@ -8045,6 +8043,172 @@ size_t trim_end(char *str){
 
 //============================== 
 //
+//    Scope
+//
+//============================== 
+
+void resolve(AST *node){
+	if(node == NULL) return;
+	switch(node->type){
+		case AST_PROGRAM:
+			{
+				for(AST *current = node->as.program.statement_list;
+						current != NULL;
+						current = current->next){ resolve(current); }
+				break;
+			}
+		case AST_ID: 
+			{ 
+				break; 
+			}
+		case AST_LITERAL: { break; }
+		case AST_UNARY_OP:
+			{
+				resolve(node->as.unop.arg);
+				break;
+			}
+		case AST_BINARY_OP:
+			{
+				resolve(node->as.binop.left);
+				resolve(node->as.binop.right);
+				break;
+			}
+		case AST_POSTFIX_OP:
+			{
+				resolve(node->as.postfix_op.target);
+				break;
+			}
+		case AST_ARRAY:
+			{
+				for(AST *current = node->as.array.first;
+						current != NULL;
+						current = current->next){ resolve(current); }
+				break;
+			}
+		case AST_INDEXING:
+			{
+				resolve(node->as.indexing.target);
+				for(AST *current = node->as.indexing.first;
+						current != NULL;
+						current = current->next){ resolve(current); }
+				break;
+			}
+		case AST_SLICE:
+			{
+				
+				resolve(node->as.slice.start);
+				resolve(node->as.slice.stop);
+				break;
+			}
+		case AST_TUPLE:
+			{
+				for(AST *current = node->as.tuple.first;
+						current != NULL;
+						current = current->next){ resolve(current); }
+				break;
+			}
+		case AST_ROW:
+			{
+				for(AST *current = node->as.row.first;
+						current != NULL;
+						current = current->next){ resolve(current); }
+				break;
+			}
+		case AST_STATEMENT_LIST:
+			{
+				for(AST *current = node->as.statement_list.first;
+						current != NULL;
+						current = current->next){ resolve(current); }
+				break;
+			}
+		case AST_CALL:
+			{
+				resolve(node->as.call.callee);
+				for(AST *current = node->as.call.first_arg;
+						current != NULL;
+						current = current->next){ resolve(current); }
+				break;
+			}
+		case AST_FN_CALL:
+			{
+				for(AST *current = node->as.fn_call.first_arg;
+						current != NULL;
+						current = current->next){ resolve(current); }
+				break;
+			}
+		case AST_PARAM:
+			{
+				resolve(node->as.param.default_value);
+				break;
+			}
+		case AST_KWARG:
+			{
+				resolve(node->as.call_arg.value);
+				break;
+			}
+		case AST_STATEMENT:
+			{
+				switch(node->statement_type){
+					case STATEMENT_WHILE:
+						{
+							resolve(node->as.while_stmt.expr);
+							resolve(node->as.while_stmt.block);
+							break;
+						}
+					case STATEMENT_IF:
+						{
+							resolve(node->as.if_stmt.condition);
+							resolve(node->as.if_stmt.if_block);
+							resolve(node->as.if_stmt.else_block);
+							break;
+						}
+					case STATEMENT_FOR:
+						{
+							resolve(node->as.for_stmt.expr);
+							resolve(node->as.for_stmt.id);
+							resolve(node->as.for_stmt.block);
+							break;
+						}
+					case STATEMENT_EXPR: { break; } // The expression node IS the statement
+					case STATEMENT_ASSIGN:
+						{
+							resolve(node->as.statement.expr);
+							resolve(node->as.statement.targets);
+							for(AST *index = node->as.statement.tensor_indices;
+									index != NULL;
+									index = index->next){ resolve(index); }
+							break;
+						}
+					case STATEMENT_DECL_ASSIGN:
+						{
+							resolve(node->as.statement.expr);
+							resolve(node->as.statement.targets);
+							for(AST *index = node->as.statement.tensor_indices;
+									index != NULL;
+									index = index->next){ resolve(index); }
+							break;
+						}
+					case STATEMENT_FUNCTION_DEF:
+						{
+							for(AST *param = node->as.fn_def.params;
+									param != NULL;
+									param = param->next){ resolve(param); }
+							resolve(node->as.fn_def.block);
+							break;
+						}
+					case STATEMENT_RETURN: { resolve(node->as.statement.expr); break; }
+					case STATEMENT_BREAK: break;
+					case STATEMENT_CONTINUE: break;
+				}
+				break;
+			}
+		case AST_NODE_TYPE_COUNT: { UNREACHABLE("resolve"); break; }
+	}
+}
+
+
+//============================== 
+//
 //    Main
 //
 //============================== 
@@ -8215,6 +8379,8 @@ int launch_repl(Arena *ta, Environment *e, char *script_path, bool quiet){
 
     if(result != PARSE_OK) continue;
 
+		resolve(ast);
+
     // Evaluation uses temporary memory
     SCRATCH_SCOPE(ta){
       run_ast(ta, ast, e, script_path);
@@ -8303,6 +8469,8 @@ int run_program(Arena *ta, Environment *e, FILE *f, char *script_path){
   parse_code   = parse_source(e,  buffer, len, ast, false);
 
   // ast_print(ast, 0);
+
+	if(parse_code == 0) resolve(ast);
 
   // Evaluation uses temporary memory
   SCRATCH_SCOPE(ta){
